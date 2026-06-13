@@ -71,7 +71,7 @@ GEAR_TRANSITION_YAW_TOLERANCE = math.radians(45.0)
 TERMINAL_LOOP_STUCK_TICKS = 240
 TERMINAL_LOOP_FORCE_RADIUS = 1.10
 TERMINAL_REPLAN_STUCK_TICKS = 360
-TERMINAL_REPLAN_MAX_COUNT = 0
+TERMINAL_REPLAN_MAX_COUNT = 2
 SEMANTIC_ENTRY_BONUS = 3.0
 FALLBACK_ENTRY_PENALTY = 4.0
 PREVIEW_MAX_TIME = 22.0
@@ -81,6 +81,16 @@ PREVIEW_MAX_BRAKE = 4.5
 PREVIEW_STEER_RATE = math.radians(240.0)
 SPATIAL_INDEX_CELL_SIZE = 4.0
 CLEARANCE_QUERY_RADIUS = 8.0
+# Corner slowdown: limit speed when a sharp bend is just ahead in the path so
+# the steer-rate-limited car tracks it instead of overshooting (e.g. the
+# lane->aisle 90-deg turn). Only applies away from the slot, leaving the
+# in-slot maneuver untouched.
+CORNER_SLOWDOWN_LOOKAHEAD = 3.2
+CORNER_SLOWDOWN_MIN_FINAL_DIST = 2.0
+CORNER_SLOWDOWN_SHARP = math.radians(70.0)
+CORNER_SLOWDOWN_MILD = math.radians(42.0)
+CORNER_SLOWDOWN_SPEED_SHARP = 0.78
+CORNER_SLOWDOWN_SPEED_MILD = 1.15
 
 
 def pretty_print_map_summary(map_payload: Dict[str, Any]) -> None:
@@ -242,8 +252,9 @@ class PlannerSkeleton:
             return
 
         self.planning_fail_reason = None
-        self.waypoints = guided_plan.waypoints
+        # waypoints assigned last = commit flag for the async planner (avoid stale-index race)
         self.hybrid_start_index = guided_plan.hybrid_start_index
+        self.waypoints = guided_plan.waypoints
         initial_clearance = self._estimate_min_obstacle_distance((start[0], start[1]))
         self.min_obstacle_distance = min(self.min_obstacle_distance, initial_clearance)
         print(
@@ -439,6 +450,7 @@ class PlannerSkeleton:
                 rule_speed = min(rule_speed, 0.30)
         if gear == "R":
             rule_speed = min(rule_speed, 0.55)
+        rule_speed = min(rule_speed, self._corner_speed_cap(self.waypoints, self.waypoint_index, final_dist))
         target_speed = self.rl_speed.adjust_target_speed(
             rule_speed=rule_speed,
             final_dist=final_dist,
@@ -609,6 +621,7 @@ class PlannerSkeleton:
         )
 
         rule_speed = self._guided_target_speed(final_dist, final_yaw_error, steer, obstacle_dist)
+        rule_speed = min(rule_speed, self._corner_speed_cap(self.waypoints, self.waypoint_index, final_dist))
         target_speed = self.rl_speed.adjust_target_speed(
             rule_speed=rule_speed,
             final_dist=final_dist,
@@ -1875,6 +1888,7 @@ class PlannerSkeleton:
             )
             front_clearance = self._estimate_forward_clearance(x, y, yaw, reverse=(gear == "R"))
             target_speed = self._target_speed(final_dist, final_yaw_error, steer, front_clearance)
+            target_speed = min(target_speed, self._corner_speed_cap(waypoints, idx, final_dist))
             if gear == "R":
                 target_speed = min(target_speed, 0.55)
             accel, brake = self._speed_command(abs(v), target_speed)
@@ -2676,6 +2690,42 @@ class PlannerSkeleton:
         if front_clearance < OBSTACLE_STOP_DISTANCE:
             target = 0.0
         return target
+
+    def _path_turn_ahead(self, wps: List[Waypoint], idx: int, window: float) -> float:
+        """Cumulative heading change (rad) along waypoint segments within
+        `window` meters ahead of `idx`. A 90-deg corner split across two
+        segments reads as ~90 deg. Stops at gear changes (handled separately)."""
+        n = len(wps)
+        if n < 3:
+            return 0.0
+        j = max(0, min(idx, n - 1))
+        accum = 0.0
+        prev_head: Optional[float] = None
+        total_turn = 0.0
+        while j < n - 1 and accum < window:
+            if wps[j][3] != wps[j + 1][3]:
+                break
+            ax, ay = wps[j][0], wps[j][1]
+            bx, by = wps[j + 1][0], wps[j + 1][1]
+            seg = math.hypot(bx - ax, by - ay)
+            if seg > 1e-6:
+                head = math.atan2(by - ay, bx - ax)
+                if prev_head is not None:
+                    total_turn += abs(self._wrap_to_pi(head - prev_head))
+                prev_head = head
+                accum += seg
+            j += 1
+        return total_turn
+
+    def _corner_speed_cap(self, wps: List[Waypoint], idx: int, final_dist: float) -> float:
+        if final_dist < CORNER_SLOWDOWN_MIN_FINAL_DIST:
+            return float("inf")
+        turn = self._path_turn_ahead(wps, idx, CORNER_SLOWDOWN_LOOKAHEAD)
+        if turn >= CORNER_SLOWDOWN_SHARP:
+            return CORNER_SLOWDOWN_SPEED_SHARP
+        if turn >= CORNER_SLOWDOWN_MILD:
+            return CORNER_SLOWDOWN_SPEED_MILD
+        return float("inf")
 
     def _inside_map(self, x: float, y: float, margin: float = 0.4) -> bool:
         if self.map_extent is None:
